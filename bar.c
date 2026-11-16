@@ -211,24 +211,12 @@ static unsigned long bar_sleeptime(struct bar *bar)
 	return sleeptime;
 }
 
-static int bar_setup(struct bar *bar)
+/* Block the signals waited for, before the bar announces itself */
+static int bar_sigsetup(struct bar *bar)
 {
-	struct block *block = bar->blocks;
 	sigset_t *set = &bar->sigset;
-	unsigned long sleeptime;
 	int sig;
 	int err;
-
-	while (block) {
-		err = block_setup(block);
-		if (err)
-			return err;
-
-		block = block->next;
-	}
-
-	sleeptime = bar_sleeptime(bar);
-	bar->sleeptime = sleeptime;
 
 	err = sys_sigemptyset(set);
 	if (err)
@@ -283,6 +271,26 @@ static int bar_setup(struct bar *bar)
 	err = sys_sigsetmask(set);
 	if (err)
 		return err;
+
+	return 0;
+}
+
+static int bar_setup(struct bar *bar)
+{
+	struct block *block = bar->blocks;
+	unsigned long sleeptime;
+	int err;
+
+	while (block) {
+		err = block_setup(block);
+		if (err)
+			return err;
+
+		block = block->next;
+	}
+
+	sleeptime = bar_sleeptime(bar);
+	bar->sleeptime = sleeptime;
 
 	if (sleeptime) {
 		err = sys_setitimer(sleeptime);
@@ -492,6 +500,12 @@ static struct bar *bar_create(bool term)
 
 	bar->term = term;
 	bar->xres_fd = -1;
+
+	err = bar_sigsetup(bar);
+	if (err) {
+		bar_destroy(bar);
+		return NULL;
+	}
 
 	err = bar_start(bar);
 	if (err) {
