@@ -24,6 +24,13 @@ color=xresource:blockColor #FFFFFF
 
 ---
 
+Without a usable display at startup, i3xrocks looks for one a few more times, for about five seconds
+(seven attempts, a quarter of a second apart at first, then up to a second apart).  As soon as a
+display provides its resources (the `RESOURCE_MANAGER` property, as loaded by `xrdb`), the properties
+naming resources follow them, without a restart.  If none does, i3xrocks logs one error on its
+standard error and the defaults stay in use until it is restarted.  Without `DISPLAY`, it does not
+look at all.
+
 3. Invalid lines and unreadable files in the configuration are skipped one by one, and the rest of the
 configuration is loaded.  The bar then shows an urgent first block naming the files with errors; run
 i3xrocks with `-v` or check its standard error for the details.
