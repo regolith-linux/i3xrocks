@@ -66,6 +66,23 @@ int sys_gettime(unsigned long *interval)
 	return 0;
 }
 
+int sys_gettime_ms(unsigned long long *msec)
+{
+	struct timespec ts;
+	int rc;
+
+	rc = clock_gettime(CLOCK_MONOTONIC, &ts);
+	if (rc == -1) {
+		sys_errno("clock_gettime(CLOCK_MONOTONIC)");
+		rc = -errno;
+		return rc;
+	}
+
+	*msec = (unsigned long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+
+	return 0;
+}
+
 int sys_setitimer(unsigned long interval)
 {
 	struct itimerval itv = {
@@ -227,14 +244,26 @@ int sys_sigsetmask(const sigset_t *set)
 	return sys_sigprocmask(set, SIG_SETMASK);
 }
 
-int sys_sigwaitinfo(sigset_t *set, int *sig, int *fd)
+/* Wait for a signal, at most timeout milliseconds unless it is negative */
+int sys_sigtimedwait(sigset_t *set, int *sig, int *fd, long timeout)
 {
+	struct timespec ts, *tsp = NULL;
 	siginfo_t siginfo;
 	int rc;
 
-	rc = sigwaitinfo(set, &siginfo);
+	if (timeout >= 0) {
+		ts.tv_sec = timeout / 1000;
+		ts.tv_nsec = (timeout % 1000) * 1000000;
+		tsp = &ts;
+	}
+
+	rc = sigtimedwait(set, &siginfo, tsp);
 	if (rc == -1) {
-		sys_errno("sigwaitinfo()");
+		/* The timeout expired, not worth a trace */
+		if (errno == EAGAIN)
+			return -EAGAIN;
+
+		sys_errno("sigtimedwait()");
 		rc = -errno;
 		return rc;
 	}

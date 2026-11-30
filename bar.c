@@ -16,6 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <limits.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,7 +79,10 @@ static void bar_poll_timed(struct bar *bar)
 	while (block) {
 		/* spawn unless it is only meant for click or signal */
 		if (block->interval != 0) {
-			block_spawn(block);
+			if (block->interval == INTERVAL_REPEAT)
+				block_restart(block);
+			else
+				block_spawn(block);
 			block_touch(block);
 		}
 
@@ -155,10 +159,8 @@ static void bar_poll_exited(struct bar *bar)
 				block_update(block);
 			}
 			block_close(block);
-			if (block->interval == INTERVAL_REPEAT) {
-				block_spawn(block);
-				block_touch(block);
-			}
+			if (block->interval == INTERVAL_REPEAT)
+				block_respawn(block);
 		} else {
 			error("unknown child process %d", pid);
 			err = sys_waitpid(pid, NULL);
@@ -166,6 +168,56 @@ static void bar_poll_exited(struct bar *bar)
 				break;
 		}
 	}
+}
+
+/* Start the repeated blocks whose deferred start is due */
+static void bar_poll_deferred(struct bar *bar)
+{
+	struct block *block = bar->blocks;
+	unsigned long long now;
+	int err;
+
+	err = sys_gettime_ms(&now);
+	if (err)
+		return;
+
+	while (block) {
+		if (block->deferred && block->deferred <= now) {
+			block_debug(block, "deferred start");
+			block->deferred = 0;
+			block_restart(block);
+		}
+
+		block = block->next;
+	}
+}
+
+/* Milliseconds until the next deferred start, or -1 if there is none */
+static long bar_poll_timeout(struct bar *bar)
+{
+	struct block *block = bar->blocks;
+	unsigned long long now, next = 0;
+	int err;
+
+	while (block) {
+		if (block->deferred && (!next || block->deferred < next))
+			next = block->deferred;
+
+		block = block->next;
+	}
+
+	if (!next)
+		return -1;
+
+	err = sys_gettime_ms(&now);
+	if (err || next <= now)
+		return 0;
+
+	/* Wake up early on a 32-bit long, the timeout is computed again */
+	if (next - now > LONG_MAX)
+		return LONG_MAX;
+
+	return next - now;
 }
 
 static void bar_poll_readable(struct bar *bar, const int fd)
@@ -402,16 +454,27 @@ static int bar_poll(struct bar *bar)
 	bar_poll_timed(bar);
 
 	while (1) {
-		err = sys_sigwaitinfo(&bar->sigset, &sig, &fd);
+		err = sys_sigtimedwait(&bar->sigset, &sig, &fd,
+				       bar_poll_timeout(bar));
 		if (err) {
 			/* Hiding the bar may interrupt this system call */
 			if (err == -EINTR)
 				continue;
+
+			/* No signal before the next deferred start */
+			if (err == -EAGAIN) {
+				bar_poll_deferred(bar);
+				continue;
+			}
+
 			break;
 		}
 
 		if (sig == SIGTERM || sig == SIGINT)
 			break;
+
+		/* Keep deferred starts on time however busy the bar is */
+		bar_poll_deferred(bar);
 
 		if (sig == SIGALRM) {
 			bar_poll_expired(bar);
