@@ -220,10 +220,8 @@ command=wget -qO - icanhazip.com
 interval=once
 ----
 
-The interval value _repeat_ (or _-2_) will respawn the command as soon as it terminates.
+The interval value _repeat_ (or _-2_) will respawn the command whenever it terminates.
 This is convenient for blocking programs which exit as soon as the awaited event arises.
-
-NOTE: clicks are not supported with this value, since such commands are unlikely to expect data on their standard input.
 
 [source,ini]
 ----
@@ -231,6 +229,29 @@ NOTE: clicks are not supported with this value, since such commands are unlikely
 [history]
 command=inotifywait -qq -e close_write ~/.bash_history; tail -1 ~/.bash_history
 interval=repeat
+----
+
+So that a command which exits at once (for instance because a program it needs is missing) is not respawned in a tight loop, the automatic starts of a _repeat_ block are at least one second apart, counted from the start of one run to the start of the next.
+A command which ran for one second or more is respawned immediately, a command which exited sooner is respawned one second after it started.
+The first start, when {progname} launches, is not delayed.
+
+If the command keeps failing quickly, that is it exits with a code other than 0 or 33 (or cannot be started at all) less than one second after it started, each consecutive failure doubles the wait: the next starts come 1, 2, 4, 8 and 16 seconds after the previous one, then every 30 seconds.
+A run which lasts one second or more, or which exits with 0 or 33, brings the wait back to one second.
+
+While the block waits, a signal or a click starts the command immediately (a click does so even when the block displays an error), and the next automatic start is counted from this one.
+
+The optional _restart_spacing_ property sets this spacing in seconds for a _repeat_ block, fractions allowed (e.g. _0.5_ or _5_).
+It replaces the one second in the rules above, and the wait after consecutive failures stops growing at thirty times this value.
+A missing value, or one which is not a positive number, means one second.
+The property has no effect with the other interval values.
+
+[source,ini]
+----
+# Count new mail, at most every 5 seconds
+[mail]
+command=inotifywait -qq -e create ~/Mail/new; ls ~/Mail/new | wc -l
+interval=repeat
+restart_spacing=5
 ----
 
 The interval value _persist_ (or _-3_) expects the command to be an infinite loop.
@@ -417,18 +438,16 @@ interval=persist
 Can I use a time interval below 1 second?::
 No, the time unit for interval is the second.
 +
-But even though I wouldn't recommend it, you can still update faster than that with loops:
+But even though I wouldn't recommend it, you can still update faster than that with a loop:
 +
 [source,ini]
 ----
-[nano1]
-command=sleep .5; date +%N
-interval=repeat
-
-[nano2]
+[nano]
 command=while sleep .5; do date +%N; done
 interval=persist
 ----
++
+A _repeat_ block would need a _restart_spacing_ below one second, since its automatic starts are one second apart by default.
 
 Can I change the block separator?::
 Not with {progname} itself, separators are drawn by i3bar.

@@ -16,6 +16,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <stdlib.h>
+
 #include "bar.h"
 #include "block.h"
 #include "json.h"
@@ -104,11 +106,17 @@ static void i3bar_print_term(const struct bar *bar)
 	fflush(stdout);
 }
 
+/* A status line being formatted */
+struct i3bar_line {
+	FILE *stream;
+	unsigned int count;
+};
+
 static int i3bar_print_pair(const char *key, const char *value, void *data)
 {
 	unsigned int index = i3bar_indexof(key);
 	bool string = i3bar_keys[index].string;
-	unsigned int *pcount = data;
+	struct i3bar_line *pline = data;
 	char buf[BUFSIZ];
 	bool escape;
 	int err;
@@ -140,10 +148,10 @@ static int i3bar_print_pair(const char *key, const char *value, void *data)
 		value = buf;
 	}
 
-	if ((*pcount)++)
-		fprintf(stdout, ",");
+	if (pline->count++)
+		fprintf(pline->stream, ",");
 
-	fprintf(stdout, "\"%s\":%s", key, value);
+	fprintf(pline->stream, "\"%s\":%s", key, value);
 
 	return 0;
 }
@@ -151,8 +159,8 @@ static int i3bar_print_pair(const char *key, const char *value, void *data)
 static int i3bar_print_block(struct block *block, void *data)
 {
 	const char *full_text = map_get(block->env, "full_text");
-	unsigned int *mcount = data;
-	unsigned int pcount = 0;
+	struct i3bar_line *mline = data;
+	struct i3bar_line pline = { mline->stream, 0 };
 	int err;
 
 	/* "full_text" is the only mandatory key */
@@ -161,44 +169,66 @@ static int i3bar_print_block(struct block *block, void *data)
 		return 0;
 	}
 
-	if ((*mcount)++)
-		fprintf(stdout, ",");
+	if (mline->count++)
+		fprintf(mline->stream, ",");
 
-	fprintf(stdout, "{");
-	err = map_for_each(block->env, i3bar_print_pair, &pcount);
-	fprintf(stdout, "}");
+	fprintf(mline->stream, "{");
+	err = map_for_each(block->env, i3bar_print_pair, &pline);
+	fprintf(mline->stream, "}");
 
 	return err;
 }
 
- int i3bar_print(const struct bar *bar)
+int i3bar_print(struct bar *bar)
 {
 	struct block *block = bar->blocks;
-	unsigned int mcount = 0;
-	int err;
+	struct i3bar_line mline = { NULL, 0 };
+	char *line = NULL;
+	size_t size = 0;
+	int err = 0;
 
 	if (bar->term) {
 		i3bar_print_term(bar);
 		return 0;
 	}
 
-	fprintf(stdout, ",[");
+	mline.stream = open_memstream(&line, &size);
+	if (!mline.stream)
+		return -ENOMEM;
+
+	fprintf(mline.stream, ",[");
 	while (block) {
-		err = i3bar_print_block(block, &mcount);
+		err = i3bar_print_block(block, &mline);
 		if (err)
 			break;
 
 		block = block->next;
 	}
-	fprintf(stdout, "]\n");
+	fprintf(mline.stream, "]\n");
+
+	if (fclose(mline.stream)) {
+		free(line);
+		return -ENOMEM;
+	}
+
+	/* Only print a status line which differs from the previous one */
+	if (bar->line && strcmp(bar->line, line) == 0) {
+		free(line);
+		return err;
+	}
+
+	fputs(line, stdout);
 	fflush(stdout);
+
+	free(bar->line);
+	bar->line = line;
 
 	return err;
 }
 
 int i3bar_printf(struct block *block, int lvl, const char *msg)
 {
-	const struct bar *bar = block->bar;
+	struct bar *bar = block->bar;
 	struct map *map = block->env;
 	int err;
 
@@ -290,6 +320,11 @@ int i3bar_click(struct bar *bar)
 		/* Look for the corresponding block */
 		block = i3bar_find(bar, click);
 		if (block) {
+			/* A waiting repeated block starts even if it shows an error */
+			if (block->tainted && block->interval == INTERVAL_REPEAT &&
+			    block->pid <= 0)
+				block->tainted = false;
+
 			if (block->tainted) {
 				err = block_reset(block);
 				if (err)

@@ -17,6 +17,7 @@
  */
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -379,8 +380,23 @@ static int block_open(struct block *block)
 	return 0;
 }
 
+/* Release the pipes of a command which could not be forked */
+static void block_unopen(struct block *block)
+{
+	sys_close(block->out[0]);
+	sys_close(block->out[1]);
+	block->out[0] = block->out[1] = -1;
+
+	if (block->interval == INTERVAL_PERSIST) {
+		sys_close(block->in[0]);
+		sys_close(block->in[1]);
+		block->in[0] = block->in[1] = -1;
+	}
+}
+
 int block_spawn(struct block *block)
 {
+	unsigned long long now;
 	int err;
 
 	if (!block->command) {
@@ -397,7 +413,108 @@ int block_spawn(struct block *block)
 	if (err)
 		return err;
 
-	return block_fork(block);
+	err = block_fork(block);
+	if (!block_is_spawned(block)) {
+		block_unopen(block);
+		return err;
+	}
+
+	/*
+	 * Whatever started the command (timer, signal, click), this start
+	 * replaces a pending one and the next automatic start is counted
+	 * from it.
+	 */
+	if (!sys_gettime_ms(&now))
+		block->started = now;
+	block->deferred = 0;
+
+	return err;
+}
+
+/* Wait in milliseconds between the last start and the next automatic one */
+static unsigned long long block_repeat_delay(const struct block *block)
+{
+	unsigned long long cap = block->spacing * REPEAT_BACKOFF_CAP;
+	unsigned long long delay = block->spacing;
+	unsigned int n;
+
+	/* Each consecutive fast failure after the first doubles the wait */
+	for (n = 1; n < block->failures && delay < cap; n++)
+		delay *= 2;
+
+	return delay < cap ? delay : cap;
+}
+
+static void block_defer(struct block *block, unsigned long long now)
+{
+	block->deferred = block->started + block_repeat_delay(block);
+
+	block_debug(block, "%u fast failure(s), next start in %llu ms",
+		    block->failures,
+		    block->deferred > now ? block->deferred - now : 0);
+}
+
+static void block_count_failure(struct block *block)
+{
+	if (block->failures < UINT_MAX)
+		block->failures++;
+}
+
+/*
+ * Start a repeated command automatically. A command which cannot be started
+ * at all counts as a fast failure, and another start is scheduled.
+ */
+int block_restart(struct block *block)
+{
+	unsigned long long now;
+	int err;
+
+	err = block_spawn(block);
+	if (!err || block_is_spawned(block))
+		return err;
+
+	block_debug(block, "failed to start command");
+
+	if (sys_gettime_ms(&now))
+		return err;
+
+	block->started = now;
+	block_count_failure(block);
+	block_defer(block, now);
+
+	return err;
+}
+
+/*
+ * Start a repeated command again once it terminated: at once if it ran for
+ * at least its spacing, otherwise one spacing after it started, or later
+ * after consecutive fast failures.
+ */
+int block_respawn(struct block *block)
+{
+	unsigned long long now;
+	bool ran_long, failed;
+	int err;
+
+	err = sys_gettime_ms(&now);
+	if (err)
+		return err;
+
+	ran_long = now - block->started >= block->spacing;
+	failed = block->code != 0 && block->code != EXIT_URGENT;
+
+	/* A long or successful run ends a streak of fast failures */
+	if (ran_long || !failed)
+		block->failures = 0;
+	else
+		block_count_failure(block);
+
+	if (ran_long)
+		return block_restart(block);
+
+	block_defer(block, now);
+
+	return 0;
 }
 
 static int block_wait(struct block *block)
@@ -478,6 +595,50 @@ int block_reap(struct block *block)
 	return 0;
 }
 
+/*
+ * Parse a positive decimal number of seconds such as "2" or "0.25" into
+ * milliseconds, independently of the locale. Sub-millisecond fractions are
+ * rounded up. Return 0 if the value is not such a number.
+ */
+static unsigned long long block_parse_spacing(const char *value)
+{
+	unsigned long long msec = 0, scale = 1000;
+	bool digits = false, rest = false;
+	const char *p = value;
+
+	while (*p == ' ' || *p == '\t')
+		p++;
+
+	for (; isdigit((unsigned char) *p); p++) {
+		digits = true;
+		if (msec < REPEAT_SPACING_MAX)
+			msec = msec * 10 + (*p - '0') * 1000;
+	}
+
+	if (*p == '.') {
+		for (p++; isdigit((unsigned char) *p); p++) {
+			digits = true;
+			if (scale > 1) {
+				scale /= 10;
+				msec += (*p - '0') * scale;
+			} else if (*p != '0') {
+				rest = true;
+			}
+		}
+	}
+
+	while (*p == ' ' || *p == '\t')
+		p++;
+
+	if (!digits || *p != '\0')
+		return 0;
+
+	if (rest)
+		msec++;
+
+	return msec < REPEAT_SPACING_MAX ? msec : REPEAT_SPACING_MAX;
+}
+
 static int i3blocks_setup(struct block *block)
 {
 	const char *value;
@@ -509,6 +670,16 @@ static int i3blocks_setup(struct block *block)
 		block->signal = 0;
 	else
 		block->signal = atoi(value);
+
+	/* Only used with interval=repeat */
+	value = map_get(block->config, "restart_spacing");
+	block->spacing = value ? block_parse_spacing(value) : 0;
+	if (!block->spacing) {
+		if (value)
+			block_debug(block, "invalid restart_spacing \"%s\"", value);
+
+		block->spacing = REPEAT_SPACING;
+	}
 
 	return 0;
 }
