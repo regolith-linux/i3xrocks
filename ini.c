@@ -59,7 +59,7 @@ static int ini_skip(struct ini *ini, bool section)
 	return 0;
 }
 
-static int ini_parse_line(char *line, size_t num, void *data)
+static int ini_parse_line(char *line, size_t len, size_t num, void *data)
 {
 	struct ini *ini = data;
 
