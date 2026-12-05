@@ -150,6 +150,7 @@ static void bar_poll_exited(struct bar *bar)
 			block_reap(block);
 			if (block->interval == INTERVAL_PERSIST) {
 				block_debug(block, "unexpected exit?");
+				block_read(block);
 			} else {
 				block_update(block);
 			}
@@ -172,14 +173,32 @@ static void bar_poll_readable(struct bar *bar, const int fd)
 	struct block *block = bar->blocks;
 
 	while (block) {
-		if (block->out[0] == fd) {
+		if (block->pid > 0 && block->out[0] == fd) {
 			block_debug(block, "readable");
-			block_update(block);
+			if (block_read(block) != -EAGAIN)
+				bar_print(bar);
 			break;
 		}
 
 		block = block->next;
 	}
+}
+
+/* The kernel falls back to SIGIO when real-time signals cannot be queued */
+static void bar_poll_outputs(struct bar *bar)
+{
+	struct block *block = bar->blocks;
+	bool updated = false;
+
+	while (block) {
+		if (block->pid > 0 && block_read(block) != -EAGAIN)
+			updated = true;
+
+		block = block->next;
+	}
+
+	if (updated)
+		bar_print(bar);
 }
 
 static int gcd(int a, int b)
@@ -190,31 +209,12 @@ static int gcd(int a, int b)
 	return a;
 }
 
-static int bar_setup(struct bar *bar)
+/* Block the signals waited for, before the bar announces itself */
+static int bar_sigsetup(struct bar *bar)
 {
-	struct block *block = bar->blocks;
 	sigset_t *set = &bar->sigset;
-	unsigned long sleeptime = 0;
 	int sig;
 	int err;
-
-	while (block) {
-		err = block_setup(block);
-		if (err)
-			return err;
-
-		/* The maximum sleep time is actually the GCD
-		 * between all positive block intervals.
-		 */
-		if (block->interval > 0) {
-			if (sleeptime > 0)
-				sleeptime = gcd(sleeptime, block->interval);
-			else
-				sleeptime = block->interval;
-		}
-
-		block = block->next;
-	}
 
 	err = sys_sigemptyset(set);
 	if (err)
@@ -253,7 +253,7 @@ static int bar_setup(struct bar *bar)
 	if (err)
 		return err;
 
-	/* I/O Possible signal for persistent blocks */
+	/* I/O Possible signal for block outputs */
 	err = sys_sigaddset(set, SIGRTMIN);
 	if (err)
 		return err;
@@ -269,6 +269,33 @@ static int bar_setup(struct bar *bar)
 	err = sys_sigsetmask(set);
 	if (err)
 		return err;
+
+	return 0;
+}
+
+static int bar_setup(struct bar *bar)
+{
+	struct block *block = bar->blocks;
+	unsigned long sleeptime = 0;
+	int err;
+
+	while (block) {
+		err = block_setup(block);
+		if (err)
+			return err;
+
+		/* The maximum sleep time is actually the GCD
+		 * between all positive block intervals.
+		 */
+		if (block->interval > 0) {
+			if (sleeptime > 0)
+				sleeptime = gcd(sleeptime, block->interval);
+			else
+				sleeptime = block->interval;
+		}
+
+		block = block->next;
+	}
 
 	if (sleeptime) {
 		err = sys_setitimer(sleeptime);
@@ -295,9 +322,9 @@ static void bar_teardown(struct bar *bar)
 	struct block *block = bar->blocks;
 	int err;
 
-	/* Disable event I/O for blocks (persistent) */
+	/* Disable event I/O for blocks (running commands) */
 	while (block) {
-		if (block->interval == INTERVAL_PERSIST) {
+		if (block->pid > 0) {
 			err = sys_async(block->out[0], 0);
 			if (err)
 				block_error(block, "failed to disable event I/O");
@@ -366,12 +393,12 @@ static int bar_poll(struct bar *bar)
 
 		if (sig == SIGIO) {
 			bar_read(bar);
+			bar_poll_outputs(bar);
 			continue;
 		}
 
 		if (sig == SIGRTMIN) {
 			bar_poll_readable(bar, fd);
-			bar_print(bar);
 			continue;
 		}
 
@@ -406,6 +433,7 @@ static void bar_destroy(struct bar *bar)
 		block = next;
 	}
 
+	line_clear(&bar->clicks);
 	free(bar);
 }
 
@@ -425,6 +453,12 @@ static struct bar *bar_create(bool term)
 	}
 
 	bar->term = term;
+
+	err = bar_sigsetup(bar);
+	if (err) {
+		bar_destroy(bar);
+		return NULL;
+	}
 
 	err = bar_start(bar);
 	if (err) {
