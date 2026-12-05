@@ -17,6 +17,7 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "bar.h"
 #include "block.h"
@@ -67,7 +68,7 @@ static unsigned int i3bar_indexof(const char *key)
 	return 0;
 }
 
-static int i3bar_line_cb(char *line, size_t num, void *data)
+static int i3bar_line_cb(char *line, size_t len, size_t num, void *data)
 {
 	unsigned int index = num + 1;
 	struct map *map = data;
@@ -80,12 +81,13 @@ static int i3bar_line_cb(char *line, size_t num, void *data)
 
 	key = i3bar_keys[index].key;
 
-	return map_set(map, key, line);
+	return map_setn(map, key, line, len);
 }
 
-int i3bar_read(int fd, size_t count, struct map *map)
+/* Parse up to count complete lines buffered from a raw stream */
+int i3bar_read(struct line *line, size_t count, struct map *map)
 {
-	return line_read(fd, count, i3bar_line_cb, map);
+	return line_parse(line, count, i3bar_line_cb, map);
 }
 
 static void i3bar_print_term(const struct bar *bar)
@@ -112,46 +114,45 @@ struct i3bar_line {
 	unsigned int count;
 };
 
-static int i3bar_print_pair(const char *key, const char *value, void *data)
+static int i3bar_print_pair(const char *key, const char *value, size_t len,
+			    void *data)
 {
 	unsigned int index = i3bar_indexof(key);
 	bool string = i3bar_keys[index].string;
 	struct i3bar_line *pline = data;
-	char buf[BUFSIZ];
 	bool escape;
-	int err;
 
 	/* Skip unknown keys */
 	if (!index)
 		return 0;
 
-	if (!value)
+	if (!value) {
 		value = "null";
+		len = strlen(value);
+	}
 
 	if (string) {
-		if (json_is_string(value))
+		if (json_is_string(value, len))
 			escape = false; /* Expected string already quoted */
 		else
 			escape = true; /* Enforce the string type */
 	} else {
-		if (json_is_valid(value))
+		if (json_is_valid(value, len))
 			escape = false; /* Already valid JSON */
 		else
 			escape = true; /* Unquoted string */
 	}
 
-	if (escape) {
-		err = json_escape(value, buf, sizeof(buf));
-		if (err)
-			return err;
-
-		value = buf;
-	}
-
 	if (pline->count++)
 		fprintf(pline->stream, ",");
 
-	fprintf(pline->stream, "\"%s\":%s", key, value);
+	fprintf(pline->stream, "\"%s\":", key);
+
+	/* Values of any size are streamed rather than formatted */
+	if (escape)
+		return json_escape(pline->stream, value, len);
+
+	fwrite(value, 1, len, pline->stream);
 
 	return 0;
 }
@@ -211,17 +212,22 @@ int i3bar_print(struct bar *bar)
 		return -ENOMEM;
 	}
 
-	/* Only print a status line which differs from the previous one */
-	if (bar->line && strcmp(bar->line, line) == 0) {
+	/*
+	 * Only print a status line which differs from the previous one,
+	 * compared by length first since status lines may be large
+	 */
+	if (bar->line && size == bar->line_len &&
+	    memcmp(bar->line, line, size) == 0) {
 		free(line);
 		return err;
 	}
 
-	fputs(line, stdout);
+	fwrite(line, 1, size, stdout);
 	fflush(stdout);
 
 	free(bar->line);
 	bar->line = line;
+	bar->line_len = size;
 
 	return err;
 }
@@ -271,6 +277,10 @@ void i3bar_stop(struct bar *bar)
 		fprintf(stdout, "]\n");
 		fflush(stdout);
 	}
+
+	free(bar->line);
+	bar->line = NULL;
+	bar->line_len = 0;
 }
 
 static struct block *i3bar_find(struct bar *bar, const struct map *map)
@@ -297,9 +307,40 @@ static struct block *i3bar_find(struct bar *bar, const struct map *map)
 	return NULL;
 }
 
-int i3bar_click(struct bar *bar)
+static int i3bar_click_block(struct bar *bar, const struct map *click)
 {
 	struct block *block;
+	int err;
+
+	/* Look for the corresponding block */
+	block = i3bar_find(bar, click);
+	if (!block)
+		return 0;
+
+	/* A waiting repeated block starts even if it shows an error */
+	if (block->tainted && block->interval == INTERVAL_REPEAT &&
+	    block->pid <= 0)
+		block->tainted = false;
+
+	if (block->tainted) {
+		err = block_reset(block);
+		if (err)
+			return err;
+
+		block->tainted = false;
+
+		return i3bar_print(bar);
+	}
+
+	err = map_copy(block->env, click);
+	if (err)
+		return err;
+
+	return block_click(block);
+}
+
+int i3bar_click(struct bar *bar)
+{
 	struct map *click;
 	int err;
 
@@ -309,42 +350,26 @@ int i3bar_click(struct bar *bar)
 
 	for (;;) {
 		/* Each click is one JSON object per line */
-		err = json_read(STDIN_FILENO, 1, click);
-		if (err) {
-			if (err == -EAGAIN)
-				err = 0;
+		err = json_read(&bar->clicks, 1, click);
+		if (err == -EAGAIN) {
+			/* Keep a partial line until the rest of it arrives */
+			err = line_fill(&bar->clicks, STDIN_FILENO);
+			if (err) {
+				if (err == -EAGAIN)
+					err = 0;
 
-			break;
-		}
-
-		/* Look for the corresponding block */
-		block = i3bar_find(bar, click);
-		if (block) {
-			/* A waiting repeated block starts even if it shows an error */
-			if (block->tainted && block->interval == INTERVAL_REPEAT &&
-			    block->pid <= 0)
-				block->tainted = false;
-
-			if (block->tainted) {
-				err = block_reset(block);
-				if (err)
-					break;
-
-				block->tainted = false;
-
-				err = i3bar_print(bar);
-				if (err)
-					break;
-			} else {
-				err = map_copy(block->env, click);
-				if (err)
-					break;
-
-				err = block_click(block);
-				if (err)
-					break;
+				break;
 			}
+
+			continue;
 		}
+
+		if (err)
+			break;
+
+		err = i3bar_click_block(bar, click);
+		if (err)
+			break;
 
 		map_clear(click);
 	}

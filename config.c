@@ -555,7 +555,8 @@ struct overlay {
 };
 
 /* Lay a property written in the user section over the package block */
-static int overlay_cb(const char *key, const char *value, void *data)
+static int overlay_cb(const char *key, const char *value, size_t len,
+		      void *data)
 {
 	struct overlay *overlay = data;
 	const char *lines;
@@ -563,7 +564,7 @@ static int overlay_cb(const char *key, const char *value, void *data)
 
 	/* Unset when written from an X resource not defined yet */
 	if (value) {
-		err = map_set(overlay->map, key, value);
+		err = map_setn(overlay->map, key, value, len);
 		if (err)
 			return err;
 	}
