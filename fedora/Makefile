@@ -27,7 +27,7 @@ build:
 
 .PHONY: check
 check:
-	@echo 'no upstream tests'
+	$(MAKE) check
 
 .PHONY: install-stage
 install-stage:
