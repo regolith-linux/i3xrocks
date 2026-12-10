@@ -29,6 +29,18 @@
 #define INTERVAL_REPEAT		-2
 #define INTERVAL_PERSIST	-3
 
+/*
+ * Minimum time in milliseconds between two automatic starts of a repeated
+ * command, unless the block sets "restart_spacing" (in seconds)
+ */
+#define REPEAT_SPACING		1000
+
+/* Upper bound of "restart_spacing" (about a year), to avoid any overflow */
+#define REPEAT_SPACING_MAX	(365ULL * 24 * 3600 * 1000)
+
+/* Consecutive fast failures stretch the wait up to this many spacings */
+#define REPEAT_BACKOFF_CAP	30
+
 #define FORMAT_RAW	0
 #define FORMAT_JSON	1
 
@@ -37,7 +49,7 @@
 #define EXIT_ERR_INTERNAL	66
 
 struct block {
-	const struct bar *bar;
+	struct bar *bar;
 
 	struct map *config;
 	struct map *env;
@@ -58,9 +70,13 @@ struct block {
 	int interval;
 	int signal;
 	unsigned format;
+	unsigned long long spacing;	/* repeat spacing, in milliseconds */
 
 	/* Runtime info */
 	unsigned long timestamp;
+	unsigned long long started;	/* last start, in milliseconds */
+	unsigned long long deferred;	/* pending start, 0 if none */
+	unsigned int failures;		/* consecutive fast failures */
 	int in[2];
 	int out[2];
 	int code;
@@ -112,6 +128,8 @@ void block_printf(struct block *block, int lvl, const char *fmt, ...);
 int block_setup(struct block *block);
 int block_click(struct block *block);
 int block_spawn(struct block *block);
+int block_restart(struct block *block);
+int block_respawn(struct block *block);
 void block_touch(struct block *block);
 int block_reap(struct block *block);
 int block_update(struct block *block);

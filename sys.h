@@ -26,6 +26,7 @@
 int sys_chdir(const char *path);
 
 int sys_gettime(unsigned long *interval);
+int sys_gettime_ms(unsigned long long *msec);
 int sys_setitimer(unsigned long interval);
 
 int sys_waitid(pid_t *pid);
@@ -40,7 +41,7 @@ int sys_sigfillset(sigset_t *set);
 int sys_sigaddset(sigset_t *set, int sig);
 int sys_sigunblock(const sigset_t *set);
 int sys_sigsetmask(const sigset_t *set);
-int sys_sigwaitinfo(sigset_t *set, int *sig, int *fd);
+int sys_sigtimedwait(sigset_t *set, int *sig, int *fd, long timeout);
 
 int sys_open(const char *path, int *fd);
 int sys_close(int fd);
