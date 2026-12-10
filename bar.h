@@ -36,6 +36,11 @@ struct bar {
 
 	/* Readable when a late display provides its X resources */
 	int xres_fd;
+
+	/* Configuration sources, read again on SIGHUP */
+	const char *path;
+	const char *conf_dir;
+	const char *user_conf_dir;
 };
 
 #define bar_printf(bar, lvl, fmt, ...) \
