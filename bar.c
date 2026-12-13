@@ -211,12 +211,8 @@ static unsigned long bar_sleeptime(struct bar *bar)
 	return sleeptime;
 }
 
-static int bar_setup(struct bar *bar)
+static int bar_setup_blocks(struct block *block)
 {
-	struct block *block = bar->blocks;
-	sigset_t *set = &bar->sigset;
-	unsigned long sleeptime;
-	int sig;
 	int err;
 
 	while (block) {
@@ -226,6 +222,20 @@ static int bar_setup(struct bar *bar)
 
 		block = block->next;
 	}
+
+	return 0;
+}
+
+static int bar_setup(struct bar *bar)
+{
+	sigset_t *set = &bar->sigset;
+	unsigned long sleeptime;
+	int sig;
+	int err;
+
+	err = bar_setup_blocks(bar->blocks);
+	if (err)
+		return err;
 
 	sleeptime = bar_sleeptime(bar);
 	bar->sleeptime = sleeptime;
@@ -240,6 +250,11 @@ static int bar_setup(struct bar *bar)
 		return err;
 
 	err = sys_sigaddset(set, SIGINT);
+	if (err)
+		return err;
+
+	/* Configuration reload */
+	err = sys_sigaddset(set, SIGHUP);
 	if (err)
 		return err;
 
@@ -375,6 +390,77 @@ static void bar_adopt(struct bar *bar)
 	bar_print(bar);
 }
 
+static int bar_load(struct bar *bar);
+
+/* Stop and free the configured blocks; the first block belongs to the bar */
+static void bar_unload(struct bar *bar)
+{
+	struct block *block = bar->blocks->next;
+	struct block *next;
+
+	while (block) {
+		next = block->next;
+		block_stop(block);
+		block_destroy(block);
+		block = next;
+	}
+
+	bar->blocks->next = NULL;
+}
+
+static void bar_reload(struct bar *bar)
+{
+	struct block *status = bar->blocks;
+	unsigned long sleeptime;
+	int err;
+
+	debug("reloading configuration");
+
+	bar_unload(bar);
+
+	/* Drop I/O notifications queued for the closed persistent blocks */
+	err = sys_sigflush(SIGRTMIN);
+	if (err)
+		error("failed to discard pending I/O signals");
+
+	/* Clear a previous message, such as a configuration error */
+	map_clear(status->config);
+	err = block_reset(status);
+	if (err)
+		error("failed to reset the bar");
+	status->tainted = false;
+	free(bar->skipped);
+	bar->skipped = NULL;
+
+	/* A load error is reported by bar_load() */
+	err = bar_load(bar);
+	if (!err) {
+		err = bar_setup_blocks(status->next);
+		if (err)
+			bar_fatal(bar, "Failed to load configuration");
+	}
+
+	/* Show the error alone, without the blocks read before it */
+	if (err)
+		bar_unload(bar);
+
+	/* Also disarm the timer when no block has a positive interval */
+	sleeptime = bar_sleeptime(bar);
+	if (sys_setitimer(sleeptime))
+		error("failed to set the timer");
+	else
+		bar->sleeptime = sleeptime;
+
+	/* X resources announced meanwhile, their notification was dropped above */
+	if (bar->xres_fd >= 0)
+		bar_adopt(bar);
+
+	bar_print(bar);
+
+	if (!err)
+		bar_poll_timed(bar);
+}
+
 static int bar_poll(struct bar *bar)
 {
 	int sig, fd;
@@ -412,6 +498,11 @@ static int bar_poll(struct bar *bar)
 
 		if (sig == SIGTERM || sig == SIGINT)
 			break;
+
+		if (sig == SIGHUP) {
+			bar_reload(bar);
+			continue;
+		}
 
 		if (sig == SIGALRM) {
 			bar_poll_expired(bar);
@@ -484,7 +575,7 @@ static struct bar *bar_create(bool term)
 	if (!bar)
 		return NULL;
 
-	bar->blocks = block_create(bar, NULL, NULL);
+	bar->blocks = block_create(bar, NULL, NULL, NULL);
 	if (!bar->blocks) {
 		bar_destroy(bar);
 		return NULL;
@@ -502,7 +593,8 @@ static struct bar *bar_create(bool term)
 	return bar;
 }
 
-static int bar_config_cb(struct map *map, struct map *xres, void *data)
+static int bar_config_cb(struct map *map, struct map *xres, const char *dir,
+			 void *data)
 {
 	struct bar *bar = data;
 	struct block *block = bar->blocks;
@@ -510,7 +602,7 @@ static int bar_config_cb(struct map *map, struct map *xres, void *data)
 	while (block->next)
 		block = block->next;
 
-	block->next = block_create(bar, map, xres);
+	block->next = block_create(bar, map, xres, dir);
 
 	map_destroy(map);
 	if (xres)
@@ -542,25 +634,26 @@ static int bar_skip_cb(const char *path, void *data)
 	return 0;
 }
 
-static void bar_load(struct bar *bar, const char *path, const char *conf_dir, const char *user_conf_dir)
+static int bar_load(struct bar *bar)
 {
+	const char *path = bar->path;
+	const char *conf_dir = bar->conf_dir;
+	const char *user_conf_dir = bar->user_conf_dir;
 	struct block *status = bar->blocks;
-	int err = 0;
+	int err;
 
 	if (path) {
 		debug("Loading config from file %s", path);
 		err = config_load(path, bar_config_cb, bar_skip_cb, bar);
 	} else if (conf_dir || user_conf_dir) {
-		if (user_conf_dir) {
-			debug("Loading config from user directory %s", user_conf_dir);
-			err = config_dir_load(user_conf_dir, bar_config_cb, bar_skip_cb, bar, true);
-		}
-
-		// If attempt at user conf failed and have system conf, or only have system conf:
-		if ((err && user_conf_dir && conf_dir) || (conf_dir && !user_conf_dir)) {
-			debug("Loading config from directory %s", conf_dir);
-			err = config_dir_load(conf_dir, bar_config_cb, bar_skip_cb, bar, false);
-		}
+		/* user files take precedence over the package files */
+		debug("Loading config from user directory %s and directory %s",
+		      user_conf_dir ? user_conf_dir : "(none)",
+		      conf_dir ? conf_dir : "(none)");
+		err = config_layers_load(user_conf_dir, conf_dir, bar_config_cb,
+					 bar_skip_cb, bar);
+	} else {
+		err = config_load(NULL, bar_config_cb, bar_skip_cb, bar);
 	}
 
 	if (err)
@@ -568,12 +661,13 @@ static void bar_load(struct bar *bar, const char *path, const char *conf_dir, co
 	else if (bar->skipped)
 		bar_fatal(bar, "Configuration errors in %s", bar->skipped);
 	else
-		return;
+		return 0;
 
 	/* Keep the message for the whole run: the setup resets the blocks */
-	err = map_copy(status->config, status->env);
-	if (err)
+	if (map_copy(status->config, status->env))
 		error("failed to keep the configuration message");
+
+	return err;
 }
 
 int bar_init(bool term, const char *path, const char *conf_dir, const char *user_conf_dir)
@@ -589,7 +683,11 @@ int bar_init(bool term, const char *path, const char *conf_dir, const char *user
 	if (!bar)
 		return -ENOMEM;
 
-	bar_load(bar, path, conf_dir, user_conf_dir);
+	bar->path = path;
+	bar->conf_dir = conf_dir;
+	bar->user_conf_dir = user_conf_dir;
+
+	bar_load(bar);
 
 	err = bar_poll(bar);
 

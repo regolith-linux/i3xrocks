@@ -21,6 +21,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <errno.h>
+#include <libgen.h>
+#include <stdio.h>
+#include <unistd.h>
 
 #include "config.h"
 #include "ini.h"
@@ -42,30 +46,82 @@
  * before (from a plain line or the globals) or none, then each
  * "<resource>[ <default>]" in order. A plain line replaces them.
  */
+struct pending {
+	struct map *map;	/* section with inherited globals */
+	struct map *xres;	/* what its properties set from X resources are made of */
+	struct map *own;	/* keys written in the section itself */
+	char *cmd_dir;		/* directory of the file that wrote "command" */
+	bool user;
+	bool dropped;
+	struct pending *next;
+};
+
 struct config {
 	struct map *section;
 	struct map *section_xres;
+	struct map *own;
 	struct map *global;
 	struct map *global_xres;
 	config_cb_t *cb;
 	config_skip_cb_t *skip_cb;
 	void *data;
+
+	char dir[PATH_MAX];		/* directory of the file being read */
+	char global_cmd_dir[PATH_MAX];
+	char section_cmd_dir[PATH_MAX];
+
+	/* layered mode: collect sections, resolve, then emit */
+	bool collect;
+	bool user;
+	struct pending *head, *tail;
 };
 
 static int config_finalize(struct config *conf)
 {
 	int err;
 
-	if (conf->section) {
-		if (conf->cb) {
-			err = conf->cb(conf->section, conf->section_xres, conf->data);
-			conf->section_xres = NULL;
-			if (err)
-				return err;
-		}
+	if (!conf->section)
+		return 0;
 
-		conf->section = NULL;
+	if (conf->collect) {
+		struct pending *p = calloc(1, sizeof(*p));
+		if (!p)
+			return -ENOMEM;
+		p->cmd_dir = strdup(conf->section_cmd_dir);
+		if (!p->cmd_dir) {
+			free(p);
+			return -ENOMEM;
+		}
+		p->map = conf->section;
+		p->xres = conf->section_xres;
+		p->own = conf->own;
+		p->user = conf->user;
+		if (conf->tail)
+			conf->tail->next = p;
+		else
+			conf->head = p;
+		conf->tail = p;
+	} else {
+		map_destroy(conf->own);
+		if (conf->cb) {
+			err = conf->cb(conf->section, conf->section_xres,
+				       conf->section_cmd_dir, conf->data);
+			if (err) {
+				conf->section = NULL;
+				conf->section_xres = NULL;
+				conf->own = NULL;
+				return err;
+			}
+		} else {
+			map_destroy(conf->section);
+			if (conf->section_xres)
+				map_destroy(conf->section_xres);
+		}
 	}
+
+	conf->section = NULL;
+	conf->section_xres = NULL;
+	conf->own = NULL;
 
 	return 0;
 }
@@ -77,6 +133,12 @@ static int config_reset(struct config *conf)
 	conf->section = map_create();
 	if (!conf->section)
 		return -ENOMEM;
+
+	conf->own = map_create();
+	if (!conf->own)
+		return -ENOMEM;
+
+	strcpy(conf->section_cmd_dir, conf->global_cmd_dir);
 
 	if (conf->global_xres) {
 		conf->section_xres = map_create();
@@ -97,6 +159,7 @@ static int config_reset(struct config *conf)
 static int config_store(struct config *conf, const char *key, const char *value)
 {
 	struct map *map = conf->section;
+	int err;
 
 	if (!map) {
 		if (!conf->global) {
@@ -105,8 +168,18 @@ static int config_store(struct config *conf, const char *key, const char *value)
 				return -ENOMEM;
 		}
 
-		map = conf->global;
+		if (strcmp(key, "command") == 0)
+			strcpy(conf->global_cmd_dir, conf->dir);
+
+		return map_set(conf->global, key, value);
 	}
+
+	if (strcmp(key, "command") == 0)
+		strcpy(conf->section_cmd_dir, conf->dir);
+
+	err = map_set(conf->own, key, value);
+	if (err)
+		return err;
 
 	return map_set(map, key, value);
 }
@@ -222,6 +295,13 @@ static int config_set_xresource(struct config *conf, const char *key, const char
 	if (err)
 		return err;
 
+	/* Written in the section, even if it stays unset for now */
+	if (conf->section && !map_get(conf->own, key)) {
+		err = map_set(conf->own, key, map_get(map, key));
+		if (err)
+			return err;
+	}
+
 	/* Without a default, the resource must be defined */
 	def = strchr(spec, ' ');
 	if (!def || def[1] == '\0') {
@@ -284,6 +364,11 @@ static int config_read(struct config *conf, int fd)
 			conf->section_xres = NULL;
 		}
 
+		if (conf->own) {
+			map_destroy(conf->own);
+			conf->own = NULL;
+		}
+
 		return skipped;
 	}
 
@@ -315,6 +400,9 @@ static int config_open(struct config *conf, const char *path, const bool single_
 		error("failed to change directory to %s", dname);
 		return err;
 	}
+
+	if (!getcwd(conf->dir, sizeof(conf->dir)))
+		snprintf(conf->dir, sizeof(conf->dir), "%s", dname);
 
 	debug("changed directory to %s", dname);
 
@@ -387,47 +475,260 @@ int config_load(const char *path, config_cb_t *cb, config_skip_cb_t *skip_cb,
 	return config_open(&conf, buf, true);
 }
 
-int config_dir_load(const char *path, config_cb_t *cb, config_skip_cb_t *skip_cb,
-		    void *data, const bool quiet)
+struct entry {
+	char name[NAME_MAX + 1];
+	char dir[PATH_MAX];
+	bool user;
+};
+
+static int entry_cmp(const void *a, const void *b)
+{
+	const struct entry *x = a, *y = b;
+	int c = strcmp(x->name, y->name);
+
+	if (c)
+		return c;
+	/* user entry first, so the package one can be skipped */
+	return (int)y->user - (int)x->user;
+}
+
+static int config_scan(const char *path, bool user, bool quiet,
+		       struct entry **list, size_t *len, size_t *cap)
+{
+	struct dirent **namelist;
+	char real[PATH_MAX];
+	int n;
+
+	n = scandir(path, &namelist, NULL, alphasort);
+	if (n < 0) {
+		if (!quiet)
+			perror(path);
+		return -1;
+	}
+
+	if (!realpath(path, real))
+		snprintf(real, sizeof(real), "%s", path);
+
+	for (int i = 0; i < n; i++) {
+		const char *name = namelist[i]->d_name;
+
+		if (strcmp(name, ".") && strcmp(name, "..")) {
+			if (*len == *cap) {
+				size_t ncap = *cap ? *cap * 2 : 32;
+				struct entry *nl = realloc(*list, ncap * sizeof(**list));
+				if (!nl) {
+					while (i < n)
+						free(namelist[i++]);
+					free(namelist);
+					return -ENOMEM;
+				}
+				*list = nl;
+				*cap = ncap;
+			}
+			snprintf((*list)[*len].name, sizeof((*list)[*len].name), "%s", name);
+			snprintf((*list)[*len].dir, sizeof((*list)[*len].dir), "%s", real);
+			(*list)[*len].user = user;
+			(*len)++;
+		}
+		free(namelist[i]);
+	}
+	free(namelist);
+
+	return 0;
+}
+
+static bool same_block(const struct map *a, const struct map *b)
+{
+	const char *an = map_get(a, "name"), *bn = map_get(b, "name");
+	const char *ai = map_get(a, "instance"), *bi = map_get(b, "instance");
+
+	if (!an || !bn || strcmp(an, bn))
+		return false;
+
+	return strcmp(ai ? ai : "", bi ? bi : "") == 0;
+}
+
+struct overlay {
+	const struct pending *user;
+	struct map *map;
+	struct map *xres;
+};
+
+/* Lay a property written in the user section over the package block */
+static int overlay_cb(const char *key, const char *value, void *data)
+{
+	struct overlay *overlay = data;
+	const char *lines;
+	int err;
+
+	/* Unset when written from an X resource not defined yet */
+	if (value) {
+		err = map_set(overlay->map, key, value);
+		if (err)
+			return err;
+	}
+
+	/* What the user section made it of replaces the package one */
+	lines = overlay->user->xres ? map_get(overlay->user->xres, key) : NULL;
+	if (!lines && (!overlay->xres || !map_get(overlay->xres, key)))
+		return 0;
+
+	if (!overlay->xres) {
+		overlay->xres = map_create();
+		if (!overlay->xres)
+			return -ENOMEM;
+	}
+
+	return map_set(overlay->xres, key, lines);
+}
+
+static int config_resolve(struct config *conf)
+{
+	for (struct pending *u = conf->head; u; u = u->next) {
+		struct pending *base = NULL;
+
+		if (!u->user)
+			continue;
+
+		for (struct pending *p = conf->head; p; p = p->next) {
+			if (p->user || p->dropped || !same_block(p->map, u->map))
+				continue;
+			p->dropped = true;
+			base = p;
+		}
+
+		if (base) {
+			struct overlay overlay = { .user = u };
+			int err;
+
+			overlay.map = map_create();
+			if (!overlay.map)
+				return -ENOMEM;
+			err = map_copy(overlay.map, base->map);
+			if (!err && base->xres) {
+				overlay.xres = map_create();
+				if (!overlay.xres)
+					err = -ENOMEM;
+				else
+					err = map_copy(overlay.xres, base->xres);
+			}
+			if (!err)
+				err = map_for_each(u->own, overlay_cb, &overlay);
+			if (err) {
+				map_destroy(overlay.map);
+				if (overlay.xres)
+					map_destroy(overlay.xres);
+				return err;
+			}
+			if (!map_get(u->own, "command")) {
+				char *dir = strdup(base->cmd_dir);
+
+				if (!dir) {
+					map_destroy(overlay.map);
+					if (overlay.xres)
+						map_destroy(overlay.xres);
+					return -ENOMEM;
+				}
+				free(u->cmd_dir);
+				u->cmd_dir = dir;
+			}
+			map_destroy(u->map);
+			u->map = overlay.map;
+			if (u->xres)
+				map_destroy(u->xres);
+			u->xres = overlay.xres;
+		}
+	}
+
+	return 0;
+}
+
+static void config_free_pending(struct config *conf)
+{
+	struct pending *p = conf->head, *next;
+
+	while (p) {
+		next = p->next;
+		if (p->map)
+			map_destroy(p->map);
+		if (p->xres)
+			map_destroy(p->xres);
+		map_destroy(p->own);
+		free(p->cmd_dir);
+		free(p);
+		p = next;
+	}
+	conf->head = conf->tail = NULL;
+}
+
+int config_layers_load(const char *user_dir, const char *pkg_dir,
+		       config_cb_t *cb, config_skip_cb_t *skip_cb, void *data)
 {
 	struct config conf = {
 		.data = data,
 		.cb = cb,
 		.skip_cb = skip_cb,
+		.collect = true,
 	};
-
+	struct entry *list = NULL;
+	size_t len = 0, cap = 0;
+	int found = 0, err = 0;
 	char buf[PATH_MAX];
-	struct dirent **namelist;
-	int n, err, retval = 0;
 
-	n = scandir(path, &namelist, NULL, alphasort);
-	if (n < 0) {
-		if (!quiet) perror(path);
-		retval = -1;
-	} else {
-		for (int i=0; i < n; i++) {			
-			char *conf_file = namelist[i]->d_name;
-			if (!retval && strcmp(conf_file, ".") != 0 && strcmp(conf_file, "..") != 0) {
-				snprintf(buf, sizeof(buf), "%s/%s", path, conf_file);
-				debug("Reading config file %s\n", buf);
-				err = config_open(&conf, buf, false);
+	if (user_dir && config_scan(user_dir, true, true, &list, &len, &cap) == 0)
+		found++;
+	if (pkg_dir && config_scan(pkg_dir, false, false, &list, &len, &cap) == 0)
+		found++;
 
-				/* An unreadable file must not discard the others */
-				if (err) {
-					error("failed to load config file %s, skipping it", conf_file);
-					retval = config_skip(&conf, buf);
-				}
-			}
-			free(namelist[i]);
-		}
-		free(namelist);
+	if (!found) {
+		free(list);
+		return -1;
 	}
 
+	qsort(list, len, sizeof(*list), entry_cmp);
+
+	for (size_t i = 0; i < len; i++) {
+		if (i > 0 && strcmp(list[i].name, list[i - 1].name) == 0)
+			continue; /* masked by the user file of the same name */
+
+		snprintf(buf, sizeof(buf), "%s/%s", list[i].dir, list[i].name);
+		debug("Reading config file %s", buf);
+		conf.user = list[i].user;
+		err = config_open(&conf, buf, false);
+
+		/* An unreadable file must not discard the others */
+		if (err) {
+			error("failed to load config file %s, skipping it", list[i].name);
+			err = config_skip(&conf, buf);
+			if (err)
+				break;
+		}
+	}
+
+	free(list);
 	if (conf.global)
 		map_destroy(conf.global);
-
 	if (conf.global_xres)
 		map_destroy(conf.global_xres);
+	if (conf.section) {
+		map_destroy(conf.section);
+		map_destroy(conf.own);
+	}
+	if (conf.section_xres)
+		map_destroy(conf.section_xres);
 
-    return retval;
+	if (!err)
+		err = config_resolve(&conf);
+
+	for (struct pending *p = conf.head; p && !err; p = p->next) {
+		if (p->dropped)
+			continue;
+		err = cb(p->map, p->xres, p->cmd_dir, data);
+		p->map = NULL; /* owned by the callback now */
+		p->xres = NULL;
+	}
+
+	config_free_pending(&conf);
+
+	return err;
 }
