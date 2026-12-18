@@ -41,6 +41,9 @@ struct bar {
 	const char *path;
 	const char *conf_dir;
 	const char *user_conf_dir;
+
+	/* Last status line printed */
+	char *line;
 };
 
 #define bar_printf(bar, lvl, fmt, ...) \
@@ -77,7 +80,7 @@ struct map;
 /* i3bar.c */
 int i3bar_read(int fd, size_t count, struct map *map);
 int i3bar_click(struct bar *bar);
-int i3bar_print(const struct bar *bar);
+int i3bar_print(struct bar *bar);
 int i3bar_printf(struct block *block, int lvl, const char *msg);
 int i3bar_setup(struct block *block);
 int i3bar_start(struct bar *bar);

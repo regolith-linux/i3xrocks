@@ -573,11 +573,23 @@ If undefined or 0, the block won&#8217;t be executed on startup (which is useful
 <p>If <em>once</em> (or <em>-1</em>), the block will be scheduled only on startup (note that a click or signal will still trigger an update).</p>
 </div>
 <div class="paragraph">
-<p>If <em>repeat</em> (or <em>-2</em>), the block will be scheduled on startup, and as soon as it terminates (useful to repeat blocking commands).</p>
+<p>If <em>repeat</em> (or <em>-2</em>), the block will be scheduled on startup, and whenever it terminates (useful to repeat blocking commands).
+Automatic starts are at least one second apart, from start to start (see <em>restart_spacing</em>): a command which ran for one second or more is started again immediately, a command which exited sooner one second after it started.
+Each consecutive failure in less than that time (an exit code other than 0 or 33) doubles the wait, up to 30 seconds; a longer or successful run brings it back to one second.
+A signal or a click starts a waiting block immediately.</p>
 </div>
 <div class="paragraph">
 <p>If <em>persist</em> (or <em>-3</em>), the block will be scheduled only on startup, and updated as soon as it outputs a line.
 Updates are thus limited to single lines.</p>
+</div>
+</div>
+<div class="sect2">
+<h3 id="_restart_spacing">restart_spacing</h3>
+<div class="paragraph">
+<p>The minimum time in seconds between two automatic starts of a <em>repeat</em> block, which may have a fraction (e.g. <em>0.5</em>).
+It defaults to one second, which is also used when the value is not a positive number.
+The wait after consecutive quick failures stops growing at thirty times this value.
+It has no effect with the other <em>interval</em> values.</p>
 </div>
 </div>
 <div class="sect2">

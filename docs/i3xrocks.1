@@ -140,10 +140,19 @@ If undefined or 0, the block won\(cqt be executed on startup (which is useful to
 .sp
 If \fIonce\fP (or \fI\-1\fP), the block will be scheduled only on startup (note that a click or signal will still trigger an update).
 .sp
-If \fIrepeat\fP (or \fI\-2\fP), the block will be scheduled on startup, and as soon as it terminates (useful to repeat blocking commands).
+If \fIrepeat\fP (or \fI\-2\fP), the block will be scheduled on startup, and whenever it terminates (useful to repeat blocking commands).
+Automatic starts are at least one second apart, from start to start (see \fIrestart_spacing\fP): a command which ran for one second or more is started again immediately, a command which exited sooner one second after it started.
+Each consecutive failure in less than that time (an exit code other than 0 or 33) doubles the wait, up to 30 seconds; a longer or successful run brings it back to one second.
+A signal or a click starts a waiting block immediately.
 .sp
 If \fIpersist\fP (or \fI\-3\fP), the block will be scheduled only on startup, and updated as soon as it outputs a line.
 Updates are thus limited to single lines.
+.SS "restart_spacing"
+.sp
+The minimum time in seconds between two automatic starts of a \fIrepeat\fP block, which may have a fraction (e.g. \fI0.5\fP).
+It defaults to one second, which is also used when the value is not a positive number.
+The wait after consecutive quick failures stops growing at thirty times this value.
+It has no effect with the other \fIinterval\fP values.
 .SS "signal"
 .sp
 The signal number used to update the block.

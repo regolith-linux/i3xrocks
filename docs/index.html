@@ -784,20 +784,8 @@ interval=once</code></pre>
 </div>
 </div>
 <div class="paragraph">
-<p>The interval value <em>repeat</em> (or <em>-2</em>) will respawn the command as soon as it terminates.
+<p>The interval value <em>repeat</em> (or <em>-2</em>) will respawn the command whenever it terminates.
 This is convenient for blocking programs which exit as soon as the awaited event arises.</p>
-</div>
-<div class="admonitionblock note">
-<table>
-<tr>
-<td class="icon">
-<div class="title">Note</div>
-</td>
-<td class="content">
-clicks are not supported with this value, since such commands are unlikely to expect data on their standard input.
-</td>
-</tr>
-</table>
 </div>
 <div class="listingblock">
 <div class="content">
@@ -805,6 +793,33 @@ clicks are not supported with this value, since such commands are unlikely to ex
 [history]
 command=inotifywait -qq -e close_write ~/.bash_history; tail -1 ~/.bash_history
 interval=repeat</code></pre>
+</div>
+</div>
+<div class="paragraph">
+<p>So that a command which exits at once (for instance because a program it needs is missing) is not respawned in a tight loop, the automatic starts of a <em>repeat</em> block are at least one second apart, counted from the start of one run to the start of the next.
+A command which ran for one second or more is respawned immediately, a command which exited sooner is respawned one second after it started.
+The first start, when i3xrocks launches, is not delayed.</p>
+</div>
+<div class="paragraph">
+<p>If the command keeps failing quickly, that is it exits with a code other than 0 or 33 (or cannot be started at all) less than one second after it started, each consecutive failure doubles the wait: the next starts come 1, 2, 4, 8 and 16 seconds after the previous one, then every 30 seconds.
+A run which lasts one second or more, or which exits with 0 or 33, brings the wait back to one second.</p>
+</div>
+<div class="paragraph">
+<p>While the block waits, a signal or a click starts the command immediately (a click does so even when the block displays an error), and the next automatic start is counted from this one.</p>
+</div>
+<div class="paragraph">
+<p>The optional <em>restart_spacing</em> property sets this spacing in seconds for a <em>repeat</em> block, fractions allowed (e.g. <em>0.5</em> or <em>5</em>).
+It replaces the one second in the rules above, and the wait after consecutive failures stops growing at thirty times this value.
+A missing value, or one which is not a positive number, means one second.
+The property has no effect with the other interval values.</p>
+</div>
+<div class="listingblock">
+<div class="content">
+<pre class="highlight"><code class="language-ini" data-lang="ini"># Count new mail, at most every 5 seconds
+[mail]
+command=inotifywait -qq -e create ~/Mail/new; ls ~/Mail/new | wc -l
+interval=repeat
+restart_spacing=5</code></pre>
 </div>
 </div>
 <div class="paragraph">
@@ -1044,18 +1059,17 @@ interval=persist</code></pre>
 <p><em>Can I use a time interval below 1 second?</em></p>
 <p>No, the time unit for interval is the second.</p>
 <div class="paragraph">
-<p>But even though I wouldn&#8217;t recommend it, you can still update faster than that with loops:</p>
+<p>But even though I wouldn&#8217;t recommend it, you can still update faster than that with a loop:</p>
 </div>
 <div class="listingblock">
 <div class="content">
-<pre class="highlight"><code class="language-ini" data-lang="ini">[nano1]
-command=sleep .5; date +%N
-interval=repeat
-
-[nano2]
+<pre class="highlight"><code class="language-ini" data-lang="ini">[nano]
 command=while sleep .5; do date +%N; done
 interval=persist</code></pre>
 </div>
+</div>
+<div class="paragraph">
+<p>A <em>repeat</em> block would need a <em>restart_spacing</em> below one second, since its automatic starts are one second apart by default.</p>
 </div>
 </li>
 <li>
