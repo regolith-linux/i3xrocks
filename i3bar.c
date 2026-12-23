@@ -150,7 +150,7 @@ static int i3bar_print_pair(const char *key, const char *value, size_t len,
 
 	/* Values of any size are streamed rather than formatted */
 	if (escape)
-		return json_escape(pline->stream, value, len);
+		return json_stringify(pline->stream, value, len);
 
 	fwrite(value, 1, len, pline->stream);
 
