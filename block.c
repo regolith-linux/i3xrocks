@@ -254,11 +254,18 @@ static int block_send_key(const char *key, const char *value, size_t len,
 			  void *data)
 {
 	FILE *stream = data;
+	int err;
 
-	fprintf(stream, ",\"%s\":", key);
+	/* Keys come from the configuration and the block output, escape them */
+	fputc(',', stream);
+	err = json_escape(stream, key, strlen(key));
+	if (err)
+		return err;
+
+	fputc(':', stream);
 
 	if (!json_is_valid(value, len))
-		return json_escape(stream, value, len);
+		return json_stringify(stream, value, len);
 
 	fwrite(value, 1, len, stream);
 
