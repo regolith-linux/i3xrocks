@@ -30,6 +30,7 @@ int json_read(struct line *line, size_t count, struct map *map);
 bool json_is_string(const char *str, size_t len);
 bool json_is_valid(const char *str, size_t len);
 int json_escape(FILE *stream, const char *str, size_t len);
+int json_stringify(FILE *stream, const char *str, size_t len);
 
 #endif /* JSON_H */
 
